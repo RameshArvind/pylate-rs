@@ -7,6 +7,7 @@ use crate::{
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
 use candle_transformers::models::bert::{BertModel, Config as BertConfig};
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -54,7 +55,7 @@ impl BaseModel {
 pub struct ColBERT {
     pub(crate) model: BaseModel,
     pub(crate) linear: Linear,
-    pub(crate) tokenizer: Tokenizer,
+    pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) mask_token_id: u32,
     pub(crate) mask_token: String,
     pub(crate) query_prefix: String,
@@ -118,7 +119,8 @@ impl ColBERT {
         };
 
         let dense_config: serde_json::Value = serde_json::from_slice(&dense_config_bytes)?;
-        let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes)?;
+        let tokenizer =
+            Tokenizer::from_bytes(&tokenizer_bytes).map_err(|e| ColbertError::Operation(e.to_string()))?;
 
         let mask_token_id = tokenizer.token_to_id(mask_token.as_str()).ok_or_else(|| {
             ColbertError::Operation(format!(
@@ -153,7 +155,7 @@ impl ColBERT {
         Ok(Self {
             model,
             linear,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             mask_token_id,
             mask_token: mask_token,
             query_prefix,
@@ -223,17 +225,16 @@ impl ColBERT {
 
         // Pad all processed embeddings to the maximum length found in the batch.
         let mut padded_tensors = Vec::with_capacity(batch_size);
-        for tensor in processed_embeddings.iter() {
+        for tensor in processed_embeddings {
             let current_len = tensor.dim(0)?;
-            let dim = tensor.dim(1)?; // Should be the same for all
             let pad_len = max_len - current_len;
 
             if pad_len > 0 {
                 let padding = Tensor::zeros((pad_len, dim), DType::F32, &self.device)?;
-                let padded = Tensor::cat(&[tensor, &padding], 0)?;
+                let padded = Tensor::cat(&[&tensor, &padding], 0)?;
                 padded_tensors.push(padded);
             } else {
-                padded_tensors.push(tensor.clone());
+                padded_tensors.push(tensor);
             }
         }
 
@@ -246,7 +247,7 @@ impl ColBERT {
     /// On CPU and non-WASM targets, this method leverages Rayon for parallel batch processing
     /// to accelerate encoding. On other targets (like GPU or WASM), it processes
     /// batches sequentially.
-    pub fn encode(&mut self, sentences: &[String], is_query: bool) -> Result<Tensor, ColbertError> {
+    pub fn encode(&self, sentences: &[String], is_query: bool) -> Result<Tensor, ColbertError> {
         if sentences.is_empty() {
             return Err(ColbertError::Operation(
                 "Input sentences cannot be empty.".into(),
@@ -256,32 +257,25 @@ impl ColBERT {
         // Use Rayon for parallel processing on CPU, but not on WASM.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if self.device.is_cpu() {
-            let mut tokenized_batches = Vec::new();
-            for batch_sentences in sentences.chunks(self.batch_size) {
-                tokenized_batches.push(self.tokenize(batch_sentences, is_query)?);
-            }
+            let all_embeddings = sentences
+                .par_chunks(self.batch_size)
+                .map(|batch_sentences| {
+                    let (token_ids, attention_mask, token_type_ids) =
+                        self.tokenize(batch_sentences, is_query)?;
 
-            let all_embeddings = tokenized_batches
-                .into_par_iter()
-                .map(
-                    |(token_ids, attention_mask, token_type_ids)| -> Result<Tensor, ColbertError> {
-                        let token_embeddings =
-                            self.model
-                                .forward(&token_ids, &attention_mask, &token_type_ids)?;
-                        let projected_embeddings = self.linear.forward(&token_embeddings)?;
+                    let token_embeddings = self
+                        .model
+                        .forward(&token_ids, &attention_mask, &token_type_ids)?;
+                    let projected_embeddings = self.linear.forward(&token_embeddings)?;
 
-                        if !self.do_query_expansion || !is_query {
-                            // Apply filtering, normalization, and padding.
-                            self.filter_normalize_and_pad(&projected_embeddings, &attention_mask)
-                                .map_err(ColbertError::from)
-                        } else {
-                            // Original behavior: just normalize.
-                            normalize_l2(&projected_embeddings)
-                        }
-                    },
-                )
+                    if !self.do_query_expansion || !is_query {
+                        self.filter_normalize_and_pad(&projected_embeddings, &attention_mask)
+                            .map_err(ColbertError::from)
+                    } else {
+                        normalize_l2(&projected_embeddings)
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-
             if all_embeddings.len() == 1 {
                 return Ok(all_embeddings.into_iter().next().unwrap());
             }
@@ -350,7 +344,7 @@ impl ColBERT {
 
     /// Tokenizes a batch of texts, applying specific logic for queries and documents.
     pub(crate) fn tokenize(
-        &mut self,
+        &self,
         texts: &[String],
         is_query: bool,
     ) -> Result<(Tensor, Tensor, Tensor), ColbertError> {
@@ -369,13 +363,13 @@ impl ColBERT {
             .map(|text| format!("{}{}", prefix, text))
             .collect();
 
+        let mut tokenizer = (*self.tokenizer).clone();
+
         // Configure tokenizer truncation to the model's maximum sequence length.
-        let _ = self
-            .tokenizer
-            .with_truncation(Some(tokenizers::TruncationParams {
-                max_length,
-                ..Default::default()
-            }));
+        let _ = tokenizer.with_truncation(Some(tokenizers::TruncationParams {
+            max_length,
+            ..Default::default()
+        }));
 
         // Configure the padding strategy based on the input type.
         let padding_params = if is_query {
@@ -393,10 +387,12 @@ impl ColBERT {
                 ..Default::default()
             }
         };
-        self.tokenizer.with_padding(Some(padding_params));
+        tokenizer.with_padding(Some(padding_params));
 
         // Tokenize the batch of prepared texts.
-        let encodings = self.tokenizer.encode_batch(texts_with_prefix, true)?;
+        let encodings = tokenizer
+            .encode_batch(texts_with_prefix, true)
+            .map_err(|e| ColbertError::Operation(e.to_string()))?;
 
         let batch_size = encodings.len();
         if batch_size == 0 {
